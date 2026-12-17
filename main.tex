@@ -1,0 +1,253 @@
+\documentclass[a4paper,UKenglish,cleveref,autoref,thm-restate]{lipics-v2021}
+
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{url}
+\graphicspath{{figures/}}
+\bibliographystyle{plainurl}
+
+\title{An Empirical Comparison of Random, \texorpdfstring{$k$}{k}-Means++ and \texorpdfstring{$k$}{k}-Means$\parallel$ Seeding for Lloyd's Clustering Algorithm}
+\titlerunning{An Empirical Comparison of $k$-Means Seeding Methods}
+
+\author{Toqa Emad}{Faculty of Artificial Intelligence, Kafr El-Sheikh University, Kafr El-Sheikh, Egypt}{}{}{}
+\authorrunning{T. Emad}
+\Copyright{Toqa Emad}
+\ccsdesc[500]{Computing methodologies~Cluster analysis}
+\ccsdesc[300]{Computing methodologies~Unsupervised learning}
+\keywords{$k$-means, initialization, $k$-means++, $k$-means$\parallel$, clustering, scalability, empirical evaluation}
+\relatedversion{} 
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The quality and cost of $k$-means clustering depend strongly on how its initial centers are selected. This paper empirically compares random seeding, $k$-means++, and a $k$-means$\parallel$-inspired oversampling procedure when each is followed by the same Lloyd refinement implementation. We evaluate the methods on the Wine and Breast Cancer datasets from scikit-learn and a reproducible synthetic Gaussian-blob dataset. Each primary configuration is repeated over 20 random seeds; we report final inertia, total and initialization runtime, Lloyd iterations, and peak traced memory. We additionally vary the number of oversampling rounds and study runtime scaling on synthetic datasets containing 300--2,400 observations. The results are dataset-dependent. On the synthetic benchmark, $k$-means++ obtains the lowest mean inertia (1,416.61), while the parallel-style method is slower and uses more traced memory. On Wine, the parallel-style method gives the lowest mean inertia (1,279.67), but the difference from the alternatives is not statistically significant under paired Wilcoxon tests. On Breast Cancer, all methods reach nearly identical objective values, while random initialization is least expensive. These findings caution against treating a theoretically scalable seeding strategy as universally faster in a small, single-process implementation.
+\end{abstract}
+
+\section{Introduction}
+
+The $k$-means objective is simple to state and difficult to optimize globally. Given observations $X=\{x_1,\ldots,x_n\}\subset\mathbb{R}^d$ and a prescribed number of clusters $k$, the task is to find centers $C=\{c_1,\ldots,c_k\}$ that minimize the sum of squared distances from each observation to its nearest center. The method is widely used because its assignment and update steps are conceptually simple and computationally practical. Lloyd's iterative procedure alternates between assigning each point to its nearest center and replacing each center by the mean of its assigned points \cite{lloyd1982}. Its output, however, depends on the initial centers: different initializations can lead to different local minima, iteration counts, and execution costs.
+
+Random initialization is inexpensive, but it may place several centers in dense regions while leaving other regions poorly represented. The $k$-means++ strategy addresses this weakness by choosing subsequent centers with probability proportional to their squared distance from the nearest selected center. Arthur and Vassilvitskii established an expected logarithmic approximation guarantee for this seeding procedure and reported practical improvements over naive initialization \cite{arthur2007}. Its sequential selection process can nevertheless require repeated passes over the data. $k$-means$\parallel$ was proposed to reduce this sequential bottleneck by oversampling candidate centers in rounds, followed by a weighted reduction step \cite{bahmani2012}.
+
+The theoretical motivation for $k$-means$\parallel$ is especially compelling for large-scale or distributed data. Yet algorithmic guarantees and asymptotic pass complexity do not automatically imply lower wall-clock time in a small in-memory implementation. Candidate generation, candidate storage, weight construction, and reduction all introduce overhead. In addition, the relative value of careful seeding depends on the geometry of the data and on the number of Lloyd iterations saved after initialization.
+
+This study therefore compares three initialization approaches under a shared implementation of Lloyd refinement. The emphasis is not to propose a new approximation guarantee, but to provide a controlled, reproducible empirical comparison across heterogeneous datasets, including a small-data setting and a synthetic setting with known generating structure. We report objective quality, runtime, iteration count, memory, a scaling experiment, and an ablation of the oversampling-round parameter.
+
+\paragraph{Research question.}
+How do random, $k$-means++, and $k$-means$\parallel$-style initialization differ in clustering objective, runtime, convergence iterations, memory use, and observed scaling when followed by the same Lloyd algorithm, and how sensitive is the parallel-style method to its number of oversampling rounds?
+
+The paper makes three contributions. First, it provides a common implementation and repeated-seed comparison of the three seeding methods on two real tabular datasets and one synthetic dataset. Second, it separates initialization time from total runtime and includes paired non-parametric comparisons rather than relying only on averages. Third, it examines scaling and the effect of changing the number of $k$-means$\parallel$ rounds. The scope is deliberately empirical: the implementation is a single-process NumPy experiment, not a distributed execution of $k$-means$\parallel$.
+
+\section{Related Work}
+
+\subsection{The $k$-Means Objective and Lloyd-Type Algorithms}
+
+MacQueen's early work described an iterative partitioning approach for classification and multivariate analysis \cite{macqueen1967}. Lloyd's least-squares quantization formulation is a foundational reference for the alternating nearest-center and centroid-update procedure commonly called Lloyd's algorithm \cite{lloyd1982}. Hartigan and Wong developed an influential transfer-based clustering algorithm that improves a partition by moving individual observations between clusters \cite{hartigan1979}. These works establish the optimization setting in which initialization is consequential: the objective is non-convex, and practical algorithms typically seek a locally stable solution rather than a guaranteed global optimum.
+
+A substantial line of research improves the efficiency of the refinement stage. Elkan uses triangle-inequality bounds to avoid redundant distance computations while preserving the result of standard $k$-means for a given initialization \cite{elkan2003}. Kanungo et al. study efficient implementations and geometric acceleration techniques for $k$-means, including the use of spatial data structures \cite{kanungo2002}. Newling and Fleuret propose tighter distance bounds for accelerated exact $k$-means and evaluate their effect across multiple experiments \cite{newling2016}. These methods focus primarily on reducing the cost of Lloyd-style iterations. The present study instead keeps the refinement routine fixed and varies the initial-center selection, making initialization the principal experimental factor.
+
+\subsection{Initialization Strategies}
+
+The simplest baseline selects $k$ observations uniformly at random. Its cost is low, but its quality can vary substantially across seeds. Arthur and Vassilvitskii introduced $k$-means++, selecting the first center uniformly and each later center with probability proportional to its squared distance from the nearest selected center. Their analysis gives an expected $O(\log k)$ approximation guarantee relative to the optimal $k$-means potential for the seeding stage, and their experiments demonstrate that careful seeding can improve practical outcomes \cite{arthur2007}.
+
+Bahmani et al. introduced $k$-means$\parallel$, a scalable variant designed to reduce the sequential dependence of $k$-means++ seeding. It samples multiple candidates per round according to a distance-based probability, repeats for a small number of rounds, and then reduces the candidate set using weights derived from the data assignment \cite{bahmani2012}. Their theoretical and empirical results motivate the use of a small number of parallel sampling rounds. Importantly, their distributed/parallel motivation should be distinguished from a serial implementation that merely follows the same oversampling idea: without parallel hardware or distributed data access, candidate-generation work can add overhead rather than reduce elapsed time.
+
+The present implementation follows this distinction. Its parallel-style initializer uses distance-weighted Bernoulli oversampling with an oversampling factor of $2k$, five rounds by default, and a weighted $D^2$ selection from the candidate set. Candidate weights are the counts of original observations assigned to each candidate's nearest candidate center. This is an experimental $k$-means$\parallel$-inspired implementation and should not be interpreted as a complete distributed reproduction of every detail of the original algorithm. The evaluation thus complements the theoretical motivation of $k$-means$\parallel$ with a focused small-scale runtime study.
+
+\section{Algorithms and Implementation}
+
+\subsection{Objective and Common Refinement}
+
+For a center set $C$, define the $k$-means potential
+\begin{equation}
+  \Phi(X,C)=\sum_{i=1}^{n}\min_{c\in C}\|x_i-c\|_2^2.
+\end{equation}
+The experiment reports this final potential as inertia. Given initial centers, the shared Lloyd routine repeatedly assigns each observation to its nearest center and recomputes each non-empty cluster center as its arithmetic mean. Empty centers are left unchanged. Iteration terminates when the assignment vector is unchanged from the previous iteration or when the maximum of 300 iterations is reached. The reported inertia is recomputed from the final centers.
+
+Squared Euclidean distances are computed in vectorized form using
+\begin{equation}
+\|x-c\|_2^2=\|x\|_2^2-2x^\top c+\|c\|_2^2,
+\end{equation}
+with negative values caused by floating-point roundoff clipped to zero. This avoids constructing an explicit three-dimensional tensor of pairwise coordinate differences.
+
+\subsection{Random Seeding}
+
+Random initialization samples $k$ distinct observations uniformly without replacement and uses them as initial centers. It has low initialization overhead and serves as the baseline. Its stochastic variation is measured by repeating the procedure with 20 random seeds.
+
+\subsection{$k$-Means++ Seeding}
+
+The first center is sampled uniformly from the observations. Let $D(x)$ denote the distance from observation $x$ to its nearest selected center. Each subsequent center is sampled with probability
+\begin{equation}
+  \Pr(x\text{ selected})=\frac{D(x)^2}{\sum_{x'\in X}D(x')^2}.
+\end{equation}
+After selecting a center, the nearest-center squared distances are updated. The process continues until $k$ centers have been selected. This is the careful-seeding procedure of Arthur and Vassilvitskii \cite{arthur2007}.
+
+\subsection{Parallel-Style Oversampling Seeding}
+
+The third initializer starts from one uniformly selected observation. In each of $r$ rounds, it computes the current potential $\Phi$, sets the oversampling factor to $\ell=2k$, and independently admits observation $x_i$ as a candidate with probability
+\begin{equation}
+  p_i=\min\left(1,\frac{\ell D(x_i)^2}{\Phi}\right).
+\end{equation}
+Distances are updated after adding the newly sampled candidates. If fewer than $k$ candidates exist after the rounds, additional observations are sampled until at least $k$ candidates are available. Each original observation is then assigned to its nearest candidate, producing candidate weights equal to assignment counts. The final $k$ centers are selected from the candidate set using a weighted $D^2$ procedure: the first candidate is sampled proportionally to its weight, and later candidates proportionally to weight times squared distance to the nearest already selected candidate.
+
+This initializer is called $k$-means$\parallel$ throughout the result tables for brevity, but the implementation qualification above is essential. It is a local, single-process, $k$-means$\parallel$-inspired variant, not a distributed performance implementation. The default round count is five; the ablation evaluates $r\in\{1,3,5,8\}$.
+
+\subsection{Timing and Memory Measurements}
+
+For each run, total runtime is measured with a high-resolution performance counter from the beginning of initialization to the end of Lloyd refinement. Initialization runtime is measured separately. Peak traced memory is collected with Python's \texttt{tracemalloc} around a complete run and reported in kilobytes. A warm-up run is performed for each dataset-method combination before the repeated measurements. Runtime values are therefore implementation- and machine-dependent, and their very small magnitudes require cautious interpretation.
+
+\section{Experimental Setup}
+
+\subsection{Datasets and Preprocessing}
+
+Three datasets are used. The Wine dataset contains 178 observations and 13 numeric features; the experiment sets $k=3$. The Breast Cancer Wisconsin diagnostic dataset distributed by scikit-learn contains 569 observations and 30 features; the experiment sets $k=2$. The synthetic dataset contains 1,000 observations in 10 dimensions, generated using scikit-learn's \texttt{make\_blobs} with eight centers, cluster standard deviation 2.0, and random state 42; its cluster count is set to $k=8$. The real datasets are loaded through the scikit-learn dataset utilities \cite{scikit-learn}.
+
+All features are standardized independently for each dataset using \texttt{StandardScaler}, yielding approximately zero mean and unit variance. No labels are used in fitting or evaluating the clustering algorithms; the known class/center counts are used only to set $k$. The real datasets are therefore treated as unlabeled feature matrices, and the evaluation focuses on inertia and computational behavior rather than classification accuracy or external clustering validity indices.
+
+\subsection{Repeated Runs and Scalability Design}
+
+For the primary comparison, each of the three methods is run with seeds 0 through 19 on each dataset, giving $3\times3\times20=180$ runs. Lloyd refinement uses a maximum of 300 iterations. We record total time, initialization time, final inertia, iteration count, and peak traced memory. The parallel-style initializer uses five rounds in the main comparison.
+
+The scalability experiment uses synthetic datasets with $n\in\{300,600,1200,2400\}$ observations, 10 features, eight generating centers, and cluster standard deviation 2.0. Each size is standardized separately and evaluated with the same three methods and 20 seeds. Mean total runtime and mean initialization runtime are plotted against sample count on logarithmic axes. This is a finite-range empirical scaling analysis, not an asymptotic complexity proof.
+
+For the ablation study, the parallel-style initializer is run with $r\in\{1,3,5,8\}$ rounds on each primary dataset, again with 20 seeds per setting. Mean and standard deviation are reported for runtime, initialization time, inertia, and Lloyd iterations.
+
+\subsection{Statistical Analysis}
+
+Paired two-sided Wilcoxon signed-rank tests compare each pair of methods for inertia, total runtime, and iteration count within each dataset. Runs are paired by their integer seed. This yields 27 tests (three datasets, three metrics, and three method pairs). The notebook uses an unadjusted significance threshold of $p<0.05$. Since no family-wise or false-discovery correction is applied, statistical significance is interpreted as exploratory. The tests do not establish practical importance, particularly for sub-millisecond timing differences.
+
+\section{Results}
+
+\subsection{Main Comparison}
+
+Table~\ref{tab:main} reports mean total runtime, final inertia, and Lloyd iterations across 20 seeds. The best mean inertia is dataset-dependent. On Wine, the parallel-style initializer has the lowest mean inertia (1,279.67), followed by random initialization (1,295.31) and $k$-means++ (1,310.89). On Breast Cancer, all three methods produce almost identical mean inertia near 11,595.6; random initialization is marginally lowest. On Synthetic Blobs, $k$-means++ obtains the lowest mean inertia (1,416.61), closely followed by the parallel-style method (1,430.80), while random initialization is substantially worse (2,035.82).
+
+\begin{table}[t]
+\caption{Main comparison across 20 random seeds. Runtime is the mean total runtime in seconds; inertia is the mean final sum of squared distances; iterations is the mean Lloyd iteration count. Lower is better for all three metrics.}\label{tab:main}
+\centering\small
+\begin{tabular}{llrrr}
+\toprule
+Dataset & Initializer & Runtime (s) & Inertia & Iterations\\
+\midrule
+Wine & Random & 0.000563 & 1295.31 & 7.60\\
+Wine & $k$-means++ & 0.000767 & 1310.89 & 6.40\\
+Wine & $k$-means$\parallel$ & 0.000890 & 1279.67 & 6.80\\
+\midrule
+Breast Cancer & Random & 0.000865 & 11595.58 & 7.00\\
+Breast Cancer & $k$-means++ & 0.001099 & 11595.62 & 7.90\\
+Breast Cancer & $k$-means$\parallel$ & 0.001687 & 11595.70 & 7.85\\
+\midrule
+Synthetic Blobs & Random & 0.002499 & 2035.82 & 11.05\\
+Synthetic Blobs & $k$-means++ & 0.002174 & 1416.61 & 7.00\\
+Synthetic Blobs & $k$-means$\parallel$ & 0.006368 & 1430.80 & 7.45\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The runtime comparison shows no universal winner. Random initialization is fastest on Wine and Breast Cancer, whereas $k$-means++ is fastest on Synthetic Blobs. The parallel-style method is slowest on all three primary datasets, consistent with the additional candidate-generation and reduction work in this serial implementation. Its average total runtime is about 1.58 times the random baseline on Wine, 1.95 times on Breast Cancer, and 2.55 times on Synthetic Blobs. The timing values are in the microsecond-to-millisecond range and should not be generalized to other hardware or optimized parallel implementations.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{plot_execution_time.png}
+\caption{Mean total runtime by initializer and dataset. Error bars show one standard deviation across 20 seeds.}
+\label{fig:runtime}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{plot_inertia.png}
+\caption{Mean final inertia by initializer and dataset. Error bars show one standard deviation across 20 seeds.}
+\label{fig:inertia}
+\end{figure}
+
+\subsection{Iterations and Memory}
+
+The iteration results broadly follow the inertia results on Synthetic Blobs: both careful seeding methods converge in fewer iterations on average than random initialization (7.00 for $k$-means++, 7.45 for the parallel-style method, and 11.05 for random). On Wine, $k$-means++ uses the fewest iterations (6.40), although its mean inertia is highest. On Breast Cancer, random initialization has the lowest mean iteration count (7.00), while the other methods require approximately 7.9 iterations.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{plot_iterations.png}
+\caption{Mean number of Lloyd iterations until assignments stabilize. Error bars show one standard deviation across 20 seeds.}
+\label{fig:iterations}
+\end{figure}
+
+Peak traced memory is also higher for the parallel-style method in the main comparison. Mean values are approximately 133.94 KB, 268.71 KB, and 1,336.80 KB for Wine, Breast Cancer, and Synthetic Blobs, respectively. The corresponding random-initialization values are 36.07 KB, 238.56 KB, and 225.50 KB. These are Python-traced allocation peaks, not total process resident memory; they should be treated as relative measurements within this implementation rather than system-level memory footprints.
+
+\subsection{Paired Statistical Comparisons}
+
+The paired Wilcoxon analysis identifies 11 significant comparisons out of 27 at the unadjusted 0.05 threshold. For inertia, the only significant differences are on Synthetic Blobs: both $k$-means++ and the parallel-style initializer have lower paired outcomes than random initialization (reported $p=0.00046$ and $p=0.00097$, respectively). The Wine inertia comparisons are not significant, despite the parallel-style method having the lowest mean. On Breast Cancer, random versus parallel-style inertia is significant ($p=0.00319$), but the absolute mean difference is extremely small (about 0.13 on a scale near 11,596).
+
+For runtime, random initialization is significantly faster than the parallel-style method on all three datasets; $k$-means++ is also significantly faster than the parallel-style method on Wine, Breast Cancer, and Synthetic Blobs. The random-versus-$k$-means++ runtime comparison is significant only on Breast Cancer in the executed run. For iteration count, the only significant comparison is random versus $k$-means++ on Synthetic Blobs ($p=0.01031$). Given the 27 uncorrected tests and very short measured runtimes, these results are exploratory and should not be interpreted as definitive evidence of general performance superiority.
+
+\subsection{Scalability}
+
+Table~\ref{tab:scalability} summarizes mean total runtime across the four synthetic sample sizes. Runtime increases with sample count for all methods. At 2,400 observations, mean total runtime is approximately 4.98 ms for $k$-means++, 7.87 ms for random initialization, and 12.25 ms for the parallel-style method. The latter also shows larger variability at 1,200 and 2,400 observations. Initialization time for random sampling remains very small, while the more involved initializers become more expensive as the candidate-selection process handles larger datasets.
+
+\begin{table}[t]
+\caption{Scalability experiment: mean total runtime in seconds (20 seeds) for synthetic datasets with 10 features and $k=8$.}\label{tab:scalability}
+\centering\small
+\begin{tabular}{r rrr}
+\toprule
+Samples & Random & $k$-means++ & $k$-means$\parallel$\\
+\midrule
+300  & 0.000705 & 0.000958 & 0.001439\\
+600  & 0.001429 & 0.001551 & 0.002324\\
+1200 & 0.003945 & 0.002694 & 0.006092\\
+2400 & 0.007874 & 0.004978 & 0.012255\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{plot_scalability_loglog.png}
+\caption{Log--log scalability analysis for total runtime and initialization runtime. Error bars indicate one standard deviation across 20 seeds.}
+\label{fig:scalability}
+\end{figure}
+
+The log--log plots show broadly increasing runtime with sample count, but the four measured sizes are insufficient to estimate a reliable asymptotic exponent. In particular, fixed overheads, Python interpreter costs, vectorized numerical kernels, and runtime noise can dominate at these small sizes. The results support only the limited observation that, in this experiment, the parallel-style initializer does not become faster than the alternatives over the tested range.
+
+\subsection{Ablation: Number of Oversampling Rounds}
+
+The ablation varies the number of parallel-style sampling rounds. On Wine, five rounds achieve the lowest mean inertia (1,279.67), while one round is fastest. On Breast Cancer, one round gives the lowest mean inertia (11,595.64) and lowest mean iteration count; three rounds are fastest by a small margin in the executed experiment. On Synthetic Blobs, five rounds provide the lowest mean inertia (1,430.80) and fewest mean iterations (7.45), while one round is fastest. Eight rounds do not consistently improve objective quality and generally increase initialization cost.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{plot_ablation.png}
+\caption{Ablation of the number of $k$-means$\parallel$-style oversampling rounds ($r\in\{1,3,5,8\}$). Error bars indicate one standard deviation across 20 seeds.}
+\label{fig:ablation}
+\end{figure}
+
+The ablation therefore reveals a quality--cost trade-off rather than a monotonic benefit from additional rounds. Five rounds are a reasonable compromise for the two datasets where the best mean inertia occurs at five, but they are not universally optimal. The near-equality of inertia values on Breast Cancer suggests that extra sampling rounds may provide little value when the dataset's standardized geometry makes the final objective relatively insensitive to initialization.
+
+\section{Analysis and Discussion}
+
+The experiments answer the research question in a dataset-dependent way. There is no single initializer that simultaneously minimizes mean inertia, runtime, and iteration count on all three datasets. The synthetic benchmark most clearly demonstrates the benefit of careful seeding: both $k$-means++ and the parallel-style method substantially improve mean inertia over random initialization and reduce the number of Lloyd iterations. Between those two, $k$-means++ has the best mean inertia and lower runtime in this serial setting. This is consistent with the view that $k$-means++ can improve solution quality without requiring a more elaborate candidate-reduction stage.
+
+Wine exhibits a different pattern. The parallel-style initializer has the lowest mean inertia, but the paired tests do not find significant differences among the three inertia distributions. $k$-means++ converges in the fewest iterations, and random initialization has the lowest measured total runtime. Thus, a lower iteration count does not necessarily translate into a lower total runtime: the initialization cost must also be included. The Wine ablation suggests that increasing the number of rounds from one to five can improve the mean objective, but further increasing it to eight does not help.
+
+Breast Cancer is comparatively insensitive to the initializer in terms of mean inertia. All three methods produce values close to 11,595.6, and the observed differences are tiny relative to the objective scale. The random method is cheapest in the main comparison and uses the fewest Lloyd iterations. In this setting, the extra candidate sampling and weighting work of the parallel-style method has no evident compensating benefit.
+
+These observations highlight the distinction between theoretical scalability and practical runtime. The original $k$-means$\parallel$ algorithm targets parallel and distributed environments where multiple candidates can be sampled efficiently across data partitions or passes \cite{bahmani2012}. Here, all operations run in one Python process. The extra candidate set and weighted reduction are serial costs; consequently, the measured result should not be used to argue that the original distributed algorithm is slower. Rather, it demonstrates that the parallel sampling idea needs an execution environment capable of exploiting its intended parallelism.
+
+The log--log scaling results are similarly limited. The parallel-style method has the largest runtime at every tested size. However, the tested range is small, and the observed times are too short and noisy to support a strong complexity claim. A more meaningful scaling study would use substantially larger datasets, repeated independent timing sessions, pinned CPU resources, and a genuinely parallel implementation. It should also compare the number of data passes or synchronization rounds, which are central to the motivation of $k$-means$\parallel$ but are not captured by a local wall-clock experiment.
+
+The study also illustrates why multiple metrics are necessary. Inertia measures the objective value but says nothing directly about computation. Iteration count measures the amount of Lloyd refinement but ignores initialization cost. Total runtime combines both stages, while initialization time helps explain overhead. Peak traced memory reveals the additional candidate-storage burden, although it is not equivalent to process RSS. A method can therefore be attractive on one metric and unattractive on another. For small datasets, low-overhead random seeding may be a reasonable engineering choice; for data with more separated or unevenly represented regions, careful seeding may substantially improve the final objective.
+
+\section{Conclusion and Limitations}
+
+This paper compared random initialization, $k$-means++, and a $k$-means$\parallel$-inspired oversampling initializer under a shared Lloyd refinement routine. Across Wine, Breast Cancer, and Synthetic Blobs, no method dominated every metric. $k$-means++ achieved the lowest mean inertia on Synthetic Blobs and the lowest mean runtime there. The parallel-style initializer achieved the lowest mean inertia on Wine but incurred the highest total runtime in the serial implementation. On Breast Cancer, the three methods produced nearly identical inertia, and random initialization was least expensive. The ablation showed that additional oversampling rounds can improve objective quality on some datasets, but the effect is not monotonic and comes with extra cost.
+
+Several limitations qualify these conclusions. First, the parallel-style initializer is an experimental single-process implementation inspired by $k$-means$\parallel$, not a distributed or multicore implementation of the original algorithm. Second, only three datasets are used, and the two real datasets are small relative to the scale at which parallel seeding is intended to matter. Third, the scalability experiment covers only four sample sizes up to 2,400 observations. Fourth, the notebook does not record hardware specifications or exact software versions; therefore, absolute runtime and memory figures are not portable. Fifth, the real datasets are evaluated only through inertia and computational metrics; no external clustering validity measures or domain-specific interpretations are included. Sixth, the Wilcoxon tests are unadjusted across 27 comparisons, and their results are exploratory. Finally, timing at sub-millisecond scales is sensitive to system load, scheduling, and measurement overhead.
+
+Future work should implement the original $k$-means$\parallel$ algorithm in an environment that exposes genuine parallel data access, benchmark larger and more varied datasets, record hardware and software configurations, and repeat timing across isolated sessions. It should also include external cluster validity measures where ground-truth labels are appropriate, report confidence intervals and corrected statistical tests, and compare additional seeding strategies. Such extensions would clarify when the theoretical advantages of parallel seeding translate into practical benefits.
+
+\paragraph{Reproducibility and AI-use note.}
+The experiment is based on the accompanying Jupyter notebook and its generated CSV logs and figures. The notebook was executed to regenerate the reported measurements for this manuscript. Before submission, the authors should replace the supplementary-material placeholder with a persistent repository URL, verify the final execution environment, and follow the applicable venue policy for disclosure of generative-AI assistance. Dagstuhl Publishing states that authors remain responsible for submitted content and that substantive GenAI use must be declared.
+
+\bibliography{references}
+\end{document}
